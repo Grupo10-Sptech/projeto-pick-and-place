@@ -6,4 +6,18 @@ __pycache__/
 data/*.sqlite3
 
 data/buffer/
+
+# Credenciais e chaves privadas
+*.pem
+
+# Dados temporários de validação Azure
+data/azure_bronze_validation/
+
+# Argumentos utilizados nos testes do Glue
+glue-azure-test-arguments.json
+
+# Vari?veis de ambiente e credenciais locais
+.env
+.env.*
+!.env.example
 credenciais.txt

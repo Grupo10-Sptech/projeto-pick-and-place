@@ -1,5 +1,4 @@
 
-import configparser
 import json
 import os
 import time as system_time
@@ -56,27 +55,12 @@ S3_REGION = os.environ.get(
 
 S3_FLUSH_INTERVAL_SECONDS = 600  # 10 minutos
 
-credentials_file = Path(__file__).resolve().with_name("credenciais.txt")
-
-config = configparser.ConfigParser()
-
-if not config.read(credentials_file):
-    raise FileNotFoundError(
-        f"Arquivo de credenciais não encontrado: {credentials_file}"
-    )
-
-if "default" not in config:
-    raise RuntimeError(
-        "A seção [default] não foi encontrada em credenciais.txt."
-    )
-
-aws_credentials = config["default"]
+# Utiliza as credenciais do perfil default:
+# Windows: C:\Users\<usuario>\.aws\credentials
 
 aws_session = boto3.Session(
-    aws_access_key_id=aws_credentials["aws_access_key_id"],
-    aws_secret_access_key=aws_credentials["aws_secret_access_key"],
-    aws_session_token=aws_credentials["aws_session_token"],
-    region_name=aws_credentials.get("region", S3_REGION),
+    profile_name="default",
+    region_name=S3_REGION,
 )
 
 s3_client = aws_session.client("s3")
@@ -277,13 +261,13 @@ incident_condition_active = {}
 consecutive_anomalies = {}
 
 
-def on_connect(client, userdata, flags, reason_code, properties=None):
-    if reason_code == 0:
+def on_connect(client, userdata, flags, rc):
+    if rc == 0:
         print(f"MQTT conectado. Inscrito em: {MQTT_TOPIC}")
         client.subscribe(MQTT_TOPIC, qos=1)
     else:
-        print(f"Falha na conexão MQTT: {reason_code}")
-
+        print(f"Falha na conexão MQTT. Código: {rc}")
+        
 
 def get_incident_count_today():
     local_timezone = ZoneInfo("America/Sao_Paulo")
@@ -440,7 +424,6 @@ def on_message(client, userdata, message):
 # ============================================================
 
 client = mqtt.Client(
-    callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
     client_id="pick-and-place-influx-writer",
 )
 

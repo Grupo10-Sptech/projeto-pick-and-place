@@ -676,7 +676,6 @@ def main():
     seed_demo_data()
 
     mqtt_client = mqtt.Client(
-        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
         client_id="pick-and-place-simulator",
     )
 

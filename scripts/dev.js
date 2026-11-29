@@ -9,6 +9,9 @@ const env = {
   ...process.env,
   INFLUX_TOKEN: localInfluxToken,
   MQTT_PORT: "1884",
+  AZURE_S3_PREFIX: "telemetria_azure/",
+  S3_BUCKET_BRONZE: "lakehouse-vibradata-bronze",
+  AZURE_EVENTHUB_CONSUMER_GROUP: "s3-bronze-consumer",
   PICK_AND_PLACE_NO_BROWSER: "1"
 };
 const isWindows = process.platform === "win32";
@@ -200,16 +203,49 @@ try {
   }
 
   if (!stopping) {
-    startProcess(pythonCommand, [
-      path.join(projectRoot, "mqtt_to_influx.py")
-    ]);
+    const startAwsMqttToInflux =
+      env.START_AWS_MQTT_TO_INFLUX?.trim().toLowerCase() !== "false";
+
+    if (startAwsMqttToInflux) {
+      console.log("Starting MQTT to InfluxDB/S3 consumer...");
+      startProcess(pythonCommand, [
+        path.join(projectRoot, "mqtt_to_influx.py")
+      ]);
+    } else {
+      console.log(
+        "AWS MQTT?S3 consumer disabled by START_AWS_MQTT_TO_INFLUX=false."
+      );
+    }
+
+    const azureDeviceConfigured =
+      env.AZURE_IOTHUB_DEVICE_CONNECTION_STRING?.trim();
+    const azureEventHubConfigured =
+      env.AZURE_IOTHUB_EVENTHUB_CONNECTION_STRING?.trim();
+
+    if (azureDeviceConfigured && azureEventHubConfigured) {
+      console.log("Starting Azure Event Hub to S3 consumer...");
+      startProcess(pythonCommand, [
+        path.join(projectRoot, "azure_eventhub_to_s3.py")
+      ]);
+
+      console.log("Starting Azure IoT gateway...");
+      startProcess(pythonCommand, [
+        path.join(projectRoot, "azure_iot_gateway.py")
+      ]);
+    } else {
+      console.warn(
+        "Azure ingestion not started: configure both Azure connection strings."
+      );
+    }
+
+    console.log("Web interface: http://localhost:5173/");
     startProcess(process.execPath, [
       path.join(projectRoot, "node_modules", "vite", "bin", "vite.js"),
       "--host",
-      "localhost",
-      "--open"
+      "localhost"
     ]);
   }
+
 } catch (error) {
   console.error(`Could not start the project: ${error.message}`);
   console.error(

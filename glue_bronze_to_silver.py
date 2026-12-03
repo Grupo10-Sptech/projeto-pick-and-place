@@ -265,6 +265,36 @@ df_silver = df_valid.select(
     "dia"
 )
 
+# =========================================================
+# 9.1. CARGA INCREMENTAL: COMPARACAO COM SILVER EXISTENTE
+# =========================================================
+
+chaves = [
+    "id_maquina",
+    "sequencia",
+    "timestamp_original"
+]
+
+df_existing = (
+    spark.read
+    .option("basePath", SILVER_PATH)
+    .parquet(
+        f"{SILVER_PATH.rstrip('/')}/ano=*/mes=*/dia=*/id_maquina=*/*.parquet"
+    )
+    .select(*chaves)
+    .dropDuplicates(chaves)
+)
+
+df_silver = df_silver.join(
+    df_existing,
+    on=chaves,
+    how="left_anti"
+)
+
+print(
+    "Novos registros pendentes para gravacao:",
+    df_silver.count()
+)
 
 # =========================================================
 # 10. CONTAGEM DOS REGISTROS

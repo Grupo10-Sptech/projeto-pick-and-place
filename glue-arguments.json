@@ -1,0 +1,6 @@
+{
+  "--BRONZE_PATH": "s3://lakehouse-vibradata-bronze/telemetria_azure/",
+  "--SILVER_PATH": "s3://lakehouse-vibradata-silver/telemetria_azure_silver/",
+  "--REJECTED_PATH": "s3://lakehouse-vibradata-silver/rejeitados_azure/",
+  "--job-bookmark-option": "job-bookmark-disable"
+}

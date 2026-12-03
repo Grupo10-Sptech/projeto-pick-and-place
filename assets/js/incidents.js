@@ -7,7 +7,6 @@ import {
 await requireDashboardRole("analyst");
 
 const incidentsUrl = "./api/incidents";
-const incidentReportUrl = "./api/incidents/report";
 const factoryMapSize = { width: 800, height: 540 };
 const machineLayout = [
   { id: "pick-and-place-01", number: 1, x: 170, y: 145 },
@@ -269,46 +268,6 @@ function renderIncidents(incidents, currentDate) {
   );
 }
 
-async function downloadMonthlyReport() {
-  const button = document.getElementById("downloadIncidentReport");
-  const status = document.getElementById("incidentReportMessage");
-
-  button.disabled = true;
-  status.textContent = "";
-  status.classList.remove("error");
-
-  try {
-    const response = await fetch(incidentReportUrl, { cache: "no-store" });
-    if (response.status === 401) {
-      window.location.replace("/login.html");
-      return;
-    }
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error || "Não foi possível baixar o relatório.");
-    }
-
-    const report = await response.blob();
-    const downloadUrl = URL.createObjectURL(report);
-    const downloadLink = document.createElement("a");
-    downloadLink.href = downloadUrl;
-    downloadLink.download = "incidentes.xlsx";
-    document.body.appendChild(downloadLink);
-    downloadLink.click();
-    downloadLink.remove();
-    window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-  } catch (error) {
-    console.error("Erro ao baixar o relatório mensal:", error);
-    status.classList.add("error");
-    status.textContent = error instanceof Error
-      ? error.message
-      : "Não foi possível baixar o relatório.";
-  } finally {
-    button.disabled = false;
-  }
-}
-
 async function loadIncidents() {
   try {
     const response = await fetch(incidentsUrl, { cache: "no-store" });
@@ -340,9 +299,6 @@ async function loadIncidents() {
 
 setupHistoryTheme();
 updatePageTitle(getCurrentDay());
-document
-  .getElementById("downloadIncidentReport")
-  .addEventListener("click", downloadMonthlyReport);
 startSystemStatusPolling();
 startAlertCountPolling();
 loadIncidents();

@@ -2454,37 +2454,6 @@ body:has(.history-columns) .history-view {
   background: rgba(249, 115, 22, 0.14);
 }
 
-.incident-report-button {
-  padding: 9px 14px;
-  border: 1px solid rgba(95, 170, 181, 0.45);
-  border-radius: 10px;
-  background: var(--surface, #1e2942);
-  color: var(--text, #e6f1ff);
-  font: inherit;
-  font-size: 0.82rem;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.incident-report-button:hover:not(:disabled) {
-  border-color: var(--blue);
-  background: rgba(95, 170, 181, 0.14);
-}
-
-.incident-report-button:disabled {
-  cursor: wait;
-  opacity: 0.65;
-}
-
-.incident-report-message {
-  color: var(--muted, #a9c0d6);
-  font-size: 0.75rem;
-}
-
-.incident-report-message.error {
-  color: var(--danger);
-}
-
 .incident-list-wrap {
   flex: 1;
   min-height: 0;

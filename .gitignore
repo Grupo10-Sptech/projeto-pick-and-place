@@ -21,3 +21,8 @@ glue-azure-test-arguments.json
 .env.*
 !.env.example
 credenciais.txt
+
+# Buffer Azure e arquivos temporarios de transferencia
+data/buffer_azure_s3/
+/air
+/pick-and-place-backend.tar.gz

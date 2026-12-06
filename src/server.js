@@ -35,7 +35,8 @@ import {
 // =====================================================
 
 const REGION = process.env.AWS_REGION || 'us-east-1';
-const PREFIX = process.env.BUCKET_PREFIX;
+const API_ONLY = process.env.API_ONLY === 'true';
+const PREFIX = process.env.BUCKET_PREFIX || (API_ONLY ? 'api-only' : undefined);
 const PORT = Number(process.env.PORT || 3000);
 
 if (!PREFIX || !/^[a-z0-9][a-z0-9-]{1,50}[a-z0-9]$/.test(PREFIX)) {
@@ -70,6 +71,8 @@ let processing = false;
 const sensorBuffer = [];
 
 const machineMetrics = new Map();
+
+const machineSequences = new Map();
 
 const counters = {
   received: 0,
@@ -115,56 +118,71 @@ function validateReading(data) {
 
   const timestamp = new Date(data.timestamp || Date.now());
 
-  if (!machine) throw new Error('machine_id não informado');
+  if (!machine) throw new Error('machine_id n?o informado');
 
   if (!Number.isFinite(vibration) || vibration < 0) {
-    throw new Error('Vibração inválida');
+    throw new Error('Vibra??o inv?lida');
   }
 
   if (!Number.isFinite(temperature) || temperature < -50 || temperature > 200) {
-    throw new Error('Temperatura inválida');
+    throw new Error('Temperatura inv?lida');
   }
 
   if (Number.isNaN(timestamp.getTime())) {
-    throw new Error('Timestamp inválido');
+    throw new Error('Timestamp inv?lido');
+  }
+
+  const vibrationThreshold = Number(data.vibration_threshold ?? 1.2);
+  const temperatureThreshold = Number(data.temperature_threshold ?? 38);
+
+  if (!Number.isFinite(vibrationThreshold) || vibrationThreshold < 0) {
+    throw new Error('Limite de vibra??o inv?lido');
+  }
+
+  if (!Number.isFinite(temperatureThreshold) || temperatureThreshold < -50) {
+    throw new Error('Limite de temperatura inv?lido');
   }
 
   const incomingStatus = String(
-  	data.status ?? data.status_maquina ?? ''
-	).trim().toLowerCase();
+    data.status ?? data.status_maquina ?? ''
+  ).trim().toLowerCase();
 
   const statusMap = {
-  	normal: 'Normal',
-  	alert: 'Alerta',
-  	alerta: 'Alerta',
-  	critical: 'Crítico',
-  	critico: 'Crítico',
-  	'crítico': 'Crítico'
-	};
+    normal: 'Normal',
+    alert: 'Alerta',
+    alerta: 'Alerta',
+    critical: 'Cr?tico',
+    critico: 'Cr?tico',
+    'cr?tico': 'Cr?tico'
+  };
 
-	let status = statusMap[incomingStatus];
+  let status = statusMap[incomingStatus];
 
-	if (!status) {
- 	 const vibrationThreshold = Number(
-   	 data.vibration_threshold ?? 1.2
- 	 );
+  if (!status) {
+    status = (
+      vibration >= vibrationThreshold ||
+      temperature >= temperatureThreshold
+    ) ? 'Alerta' : 'Normal';
+  }
 
-  	 const temperatureThreshold = Number(
-	    data.temperature_threshold ?? 38
-	  );
+  const previousSequence = machineSequences.get(machine) || 0;
+  const incomingSequence = Number(data.sequence ?? data.sequencia);
 
-	  status = (
-	    vibration >= vibrationThreshold ||
-	    temperature >= temperatureThreshold
-	  ) ? 'Alerta' : 'Normal';
-	}
+  const sequence = (
+    Number.isSafeInteger(incomingSequence) && incomingSequence > 0
+  ) ? incomingSequence : previousSequence + 1;
+
+  machineSequences.set(machine, Math.max(previousSequence, sequence));
 
   return {
     id: crypto.randomUUID(),
     machine_id: machine,
     timestamp: timestamp.toISOString(),
+    sequence,
     vibration,
     temperature,
+    vibration_threshold: vibrationThreshold,
+    temperature_threshold: temperatureThreshold,
     status
   };
 }
@@ -819,37 +837,49 @@ function aggregateGold(records) {
 
 async function saveInflux(reading) {
   const url = process.env.INFLUX_URL;
+  const token = process.env.INFLUX_TOKEN;
+  const org = process.env.INFLUX_ORG;
+  const bucket = process.env.INFLUX_BUCKET;
 
-  if (!url || !process.env.INFLUX_TOKEN) return;
-
-  const measurement = 'machine_sensors';
+  if (!url || !token || !org || !bucket) return;
 
   const escapeTag = value =>
-    String(value).replace(/[ ,=]/g, '\\$&');
+    String(value).replace(/[ ,=]/g, '\$&');
+
+  const escapeFieldString = value =>
+    String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+  const fields = [
+    `vibration=${reading.vibration}`,
+    `temperature=${reading.temperature}`,
+    `vibration_threshold=${reading.vibration_threshold}`,
+    `temperature_threshold=${reading.temperature_threshold}`,
+    `sequence=${reading.sequence}i`,
+    `status="${escapeFieldString(reading.status)}"`
+  ].join(',');
 
   const line =
-    `${measurement},machine=${escapeTag(reading.machine_id)} ` +
-    `vibration=${reading.vibration},` +
-    `temperature=${reading.temperature},` +
-    `status="${reading.status}" ` +
+    `machine_sensors,machine=${escapeTag(reading.machine_id)} ` +
+    fields + ' ' +
     `${new Date(reading.timestamp).getTime() * 1000000}`;
 
   const endpoint =
-    `${url}/api/v2/write?org=${encodeURIComponent(process.env.INFLUX_ORG)}` +
-    `&bucket=${encodeURIComponent(process.env.INFLUX_BUCKET)}` +
+    `${url.replace(/\/$/, '')}/api/v2/write?org=${encodeURIComponent(org)}` +
+    `&bucket=${encodeURIComponent(bucket)}` +
     `&precision=ns`;
 
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: {
-      Authorization: `Token ${process.env.INFLUX_TOKEN}`,
+      Authorization: `Token ${token}`,
       'Content-Type': 'text/plain'
     },
     body: line
   });
 
   if (!response.ok) {
-    throw new Error(`InfluxDB: ${response.status}`);
+    const detail = await response.text().catch(() => '');
+    throw new Error(`InfluxDB: ${response.status} ${detail}`.trim());
   }
 }
 
@@ -1238,6 +1268,290 @@ function initializeMQTT() {
 }
 
 // =====================================================
+
+// =====================================================
+// CONSULTA OPERACIONAL - INFLUXDB
+// =====================================================
+
+function parseInfluxCsvLine(line) {
+  const values = [];
+  let value = '';
+  let quoted = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+
+    if (char === '"') {
+      if (quoted && line[i + 1] === '"') {
+        value += '"';
+        i++;
+      } else {
+        quoted = !quoted;
+      }
+    } else if (char === ',' && !quoted) {
+      values.push(value);
+      value = '';
+    } else {
+      value += char;
+    }
+  }
+
+  values.push(value);
+  return values;
+}
+
+async function queryInfluxSamples(machine, range, limit) {
+  const url = process.env.INFLUX_URL;
+  const token = process.env.INFLUX_TOKEN;
+  const org = process.env.INFLUX_ORG;
+  const bucket = process.env.INFLUX_BUCKET;
+
+  if (!url || !token || !org || !bucket) {
+    throw new Error('Configura??o de consulta do InfluxDB incompleta.');
+  }
+
+  const query = `
+from(bucket: "${bucket}")
+  |> range(start: -${range})
+  |> filter(fn: (r) =>
+    r._measurement == "machine_sensors" and
+    r.machine == "${machine}" and
+    (r._field == "vibration" or
+     r._field == "temperature" or
+     r._field == "status" or
+     r._field == "sequence" or
+     r._field == "vibration_threshold" or
+     r._field == "temperature_threshold")
+  )
+  |> pivot(
+    rowKey: ["_time", "machine"],
+    columnKey: ["_field"],
+    valueColumn: "_value"
+  )
+  |> sort(columns: ["_time"], desc: true)
+  |> limit(n: ${limit})
+  |> sort(columns: ["_time"])
+  |> keep(columns: [
+    "_time", "machine", "vibration", "temperature",
+    "status", "sequence", "vibration_threshold",
+    "temperature_threshold"
+  ])
+`;
+
+  const endpoint =
+    `${url.replace(/\/$/, '')}/api/v2/query?org=${encodeURIComponent(org)}`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Token ${token}`,
+      'Content-Type': 'application/vnd.flux',
+      Accept: 'text/csv'
+    },
+    body: query
+  });
+
+  const csv = await response.text();
+
+  if (!response.ok) {
+    throw new Error(`InfluxDB consulta ${response.status}: ${csv.slice(0, 500)}`);
+  }
+
+  const lines = csv.split(/\r?\n/).filter(line => line.trim() !== '');
+  const records = [];
+  let headers = null;
+
+  for (const line of lines) {
+    if (line.startsWith('#')) continue;
+
+    const values = parseInfluxCsvLine(line);
+
+    // O InfluxDB pode devolver cabe?alhos separados por tabela.
+    if (values.includes('_time') && values.includes('vibration')) {
+      headers = values;
+      continue;
+    }
+
+    if (!headers || values.length !== headers.length) continue;
+
+    const row = Object.fromEntries(
+      headers.map((header, index) => [header, values[index] ?? ''])
+    );
+
+    const timestamp = row._time;
+    const vibration = Number(row.vibration);
+    const temperature = Number(row.temperature);
+
+    if (
+      !timestamp ||
+      !Number.isFinite(vibration) ||
+      !Number.isFinite(temperature)
+    ) {
+      continue;
+    }
+
+    records.push({
+      timestamp,
+      sequence: Number(row.sequence),
+      vibration,
+      temperature,
+      vibration_threshold: Number(row.vibration_threshold),
+      temperature_threshold: Number(row.temperature_threshold),
+      status: row.status || ''
+    });
+  }
+  return records;
+}
+
+async function queryInfluxSampleCount(machine, range) {
+  const url = process.env.INFLUX_URL;
+  const token = process.env.INFLUX_TOKEN;
+  const org = process.env.INFLUX_ORG;
+  const bucket = process.env.INFLUX_BUCKET;
+
+  if (!url || !token || !org || !bucket) {
+    throw new Error('Configura??o de consulta do InfluxDB incompleta.');
+  }
+
+  const query = `
+from(bucket: "${bucket}")
+  |> range(start: -${range})
+  |> filter(fn: (r) =>
+    r._measurement == "machine_sensors" and
+    r.machine == "${machine}" and
+    r._field == "vibration"
+  )
+  |> group()
+  |> count(column: "_value")
+  |> keep(columns: ["_value"])
+`;
+
+  const endpoint =
+    `${url.replace(/\/$/, '')}/api/v2/query?org=${encodeURIComponent(org)}`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Token ${token}`,
+      'Content-Type': 'application/vnd.flux',
+      Accept: 'text/csv'
+    },
+    body: query
+  });
+
+  const csv = await response.text();
+
+  if (!response.ok) {
+    throw new Error(`InfluxDB contagem ${response.status}: ${csv.slice(0, 500)}`);
+  }
+
+  const lines = csv.split(/\r?\n/).filter(line => line.trim() !== '');
+  let headers = null;
+
+  for (const line of lines) {
+    if (line.startsWith('#')) continue;
+
+    const values = parseInfluxCsvLine(line);
+
+    if (values.includes('_value')) {
+      headers = values;
+      continue;
+    }
+
+    if (!headers || values.length !== headers.length) continue;
+
+    const row = Object.fromEntries(
+      headers.map((header, index) => [header, values[index] ?? ''])
+    );
+
+    const count = Number(row._value);
+    if (Number.isSafeInteger(count) && count >= 0) return count;
+  }
+
+  return 0;
+}
+
+function normalizeInfluxSample(sample, index) {
+  return {
+    ...sample,
+    sequence: Number.isSafeInteger(sample.sequence) && sample.sequence > 0
+      ? sample.sequence
+      : index + 1,
+    vibration_threshold: Number.isFinite(sample.vibration_threshold)
+      ? sample.vibration_threshold
+      : 1.2,
+    temperature_threshold: Number.isFinite(sample.temperature_threshold)
+      ? sample.temperature_threshold
+      : 38
+  };
+}
+
+function validateDashboardMachine(value) {
+  return /^pick-and-place-(0[1-9]|10)$/.test(String(value || ''));
+}
+
+// ?ltimas 60 leituras da m?quina selecionada
+app.get('/api/sensors/sample', async (req, res) => {
+  try {
+    const machine = String(req.query.machine || '');
+
+    if (!validateDashboardMachine(machine)) {
+      return res.status(400).json({
+        error: 'M?quina inv?lida.'
+      });
+    }
+
+    const [records, totalSamples] = await Promise.all([
+      queryInfluxSamples(machine, '24h', 60),
+      queryInfluxSampleCount(machine, '24h')
+    ]);
+    const samples = records.map(normalizeInfluxSample);
+
+    return res.json({
+      machine,
+      samples,
+      total_samples: totalSamples
+    });
+  } catch (error) {
+    console.error('[API SENSOR SAMPLE]', error.message);
+
+    return res.status(502).json({
+      error: 'N?o foi poss?vel consultar as amostras no InfluxDB.'
+    });
+  }
+});
+
+// Leituras dos ?ltimos 10 minutos da m?quina selecionada
+app.get('/api/sensors/minute-samples', async (req, res) => {
+  try {
+    const machine = String(req.query.machine || '');
+
+    if (!validateDashboardMachine(machine)) {
+      return res.status(400).json({
+        error: 'M?quina inv?lida.'
+      });
+    }
+
+    const records = await queryInfluxSamples(machine, '10m', 1000);
+
+    return res.json({
+      machine,
+      samples: records.map(sample => ({
+        timestamp: sample.timestamp,
+        temperature: sample.temperature,
+        vibration: sample.vibration
+      }))
+    });
+  } catch (error) {
+    console.error('[API MINUTE SAMPLES]', error.message);
+
+    return res.status(502).json({
+      error: 'N?o foi poss?vel consultar as amostras por minuto.'
+    });
+  }
+});
+
+
 // API PARA O DASHBOARD
 // =====================================================
 
@@ -1405,6 +1719,16 @@ app.post('/api/configurations', async (req, res) => {
 
 async function start() {
   try {
+    // Modo isolado para testar as APIs sem iniciar consumidores
+    // MQTT, infraestrutura AWS ou ciclos do Lakehouse.
+    if (process.env.API_ONLY === 'true') {
+      app.listen(PORT, '127.0.0.1', () => {
+        console.log(`[API ONLY] API dispon?vel em http://localhost:${PORT}`);
+        console.log('[API ONLY] MQTT e processamento Lakehouse desativados.');
+      });
+      return;
+    }
+
     await initializeInfrastructure();
 
     initializeMQTT();

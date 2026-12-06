@@ -1,4 +1,4 @@
-
+﻿
 import json
 import os
 import time as system_time
@@ -18,7 +18,7 @@ from machine_catalog import MACHINE_IDS, MAX_INCIDENTS_PER_DAY
 
 
 # ============================================================
-# CONFIGURAÇÕES MQTT
+# CONFIGURAÃ‡Ã•ES MQTT
 # ============================================================
 
 MQTT_HOST = "127.0.0.1"
@@ -27,7 +27,7 @@ MQTT_TOPIC = "projeto-iot/sensores/pick-and-place-01"
 
 
 # ============================================================
-# CONFIGURAÇÕES INFLUXDB
+# CONFIGURAÃ‡Ã•ES INFLUXDB
 # ============================================================
 
 INFLUX_URL = "http://127.0.0.1:8086"
@@ -36,11 +36,11 @@ INFLUX_BUCKET = "sensores"
 INFLUX_TOKEN = os.environ.get("INFLUX_TOKEN")
 
 if not INFLUX_TOKEN:
-    raise RuntimeError("Defina a variável de ambiente INFLUX_TOKEN.")
+    raise RuntimeError("Defina a variÃ¡vel de ambiente INFLUX_TOKEN.")
 
 
 # ============================================================
-# CONFIGURAÇÕES AWS
+# CONFIGURAÃ‡Ã•ES AWS
 # ============================================================
 
 S3_BUCKET_BRONZE = os.environ.get(
@@ -58,12 +58,22 @@ S3_FLUSH_INTERVAL_SECONDS = 600  # 10 minutos
 # Utiliza as credenciais do perfil default:
 # Windows: C:\Users\<usuario>\.aws\credentials
 
-aws_session = boto3.Session(
-    profile_name="default",
-    region_name=S3_REGION,
+START_AWS_MQTT_TO_INFLUX = (
+    os.environ.get("START_AWS_MQTT_TO_INFLUX", "true")
+    .strip()
+    .lower() != "false"
 )
 
-s3_client = aws_session.client("s3")
+aws_session = (
+    boto3.Session(
+        profile_name="default",
+        region_name=S3_REGION,
+    )
+    if START_AWS_MQTT_TO_INFLUX
+    else None
+)
+
+s3_client = aws_session.client("s3") if aws_session else None
 
 
 # ============================================================
@@ -86,7 +96,7 @@ last_bronze_flush = system_time.monotonic()
 def save_to_local_buffer(data):
     """
     Grava uma leitura no arquivo local.
-    O fsync solicita a sincronização dos dados com o armazenamento.
+    O fsync solicita a sincronizaÃ§Ã£o dos dados com o armazenamento.
     """
 
     serialized_data = json.dumps(
@@ -103,7 +113,7 @@ def save_to_local_buffer(data):
 def rotate_active_buffer():
     """
     Fecha logicamente o lote ativo e cria um arquivo pendente
-    com nome único. O arquivo original não é removido.
+    com nome Ãºnico. O arquivo original nÃ£o Ã© removido.
     """
 
     if not ACTIVE_BUFFER_FILE.exists():
@@ -128,8 +138,11 @@ def rotate_active_buffer():
 def upload_pending_files():
     """
     Envia todos os arquivos pendentes para o S3.
-    O arquivo local só é removido após confirmação do put_object.
+    O arquivo local sÃ³ Ã© removido apÃ³s confirmaÃ§Ã£o do put_object.
     """
+
+    if not START_AWS_MQTT_TO_INFLUX:
+        return
 
     pending_files = sorted(PENDING_DIR.glob("bronze-*.jsonl"))
 
@@ -144,8 +157,8 @@ def upload_pending_files():
                 pending_file.unlink()
                 continue
 
-            # Usa a data de criação/modificação do arquivo para
-            # organizar os dados nas partições da Bronze.
+            # Usa a data de criaÃ§Ã£o/modificaÃ§Ã£o do arquivo para
+            # organizar os dados nas partiÃ§Ãµes da Bronze.
             file_date = datetime.fromtimestamp(
                 pending_file.stat().st_mtime,
                 tz=timezone.utc,
@@ -156,7 +169,7 @@ def upload_pending_files():
             day = file_date.strftime("%d")
             hour = file_date.strftime("%H")
 
-            # A mesma chave será usada nas tentativas seguintes.
+            # A mesma chave serÃ¡ usada nas tentativas seguintes.
             s3_key = (
                 f"telemetria/"
                 f"ano={year}/"
@@ -174,7 +187,7 @@ def upload_pending_files():
                 ServerSideEncryption="AES256",
             )
 
-            # Só exclui o arquivo depois da confirmação do S3.
+            # SÃ³ exclui o arquivo depois da confirmaÃ§Ã£o do S3.
             pending_file.unlink()
 
             number_of_readings = content.count(b"\n")
@@ -193,7 +206,7 @@ def upload_pending_files():
 
             print(
                 "[BUFFER LOCAL] Arquivo preservado. "
-                "Será tentado novamente."
+                "SerÃ¡ tentado novamente."
             )
 
 
@@ -203,7 +216,7 @@ def flush_bronze_batch(force=False):
     1. Transforma o arquivo ativo em lote pendente.
     2. Tenta enviar os arquivos pendentes ao S3.
 
-    Com force=True, executa as duas operações imediatamente.
+    Com force=True, executa as duas operaÃ§Ãµes imediatamente.
     """
 
     global last_bronze_flush
@@ -219,9 +232,9 @@ def flush_bronze_batch(force=False):
 
 def recover_pending_files():
     """
-    Executada na inicialização.
+    Executada na inicializaÃ§Ã£o.
     Recupera o arquivo ativo que possa ter sobrado de uma
-    execução anterior e tenta enviar todos os lotes pendentes.
+    execuÃ§Ã£o anterior e tenta enviar todos os lotes pendentes.
     """
 
     print("[BUFFER LOCAL] Verificando arquivos pendentes...")
@@ -239,7 +252,7 @@ def recover_pending_files():
 
 
 # ============================================================
-# CONEXÃO INFLUXDB
+# CONEXÃƒO INFLUXDB
 # ============================================================
 
 influx_client = InfluxDBClient(
@@ -266,7 +279,7 @@ def on_connect(client, userdata, flags, rc):
         print(f"MQTT conectado. Inscrito em: {MQTT_TOPIC}")
         client.subscribe(MQTT_TOPIC, qos=1)
     else:
-        print(f"Falha na conexão MQTT. Código: {rc}")
+        print(f"Falha na conexÃ£o MQTT. CÃ³digo: {rc}")
         
 
 def get_incident_count_today():
@@ -321,7 +334,7 @@ def on_message(client, userdata, message):
 
         if machine_id not in MACHINE_IDS:
             raise ValueError(
-                f"Máquina não cadastrada: {machine_id}"
+                f"MÃ¡quina nÃ£o cadastrada: {machine_id}"
             )
 
         temperature = float(data["temperature"])
@@ -342,11 +355,12 @@ def on_message(client, userdata, message):
             or vibration > vibration_threshold
         )
 
-        # Primeiro salva localmente. Assim, a leitura já fica
-        # preservada antes das operações seguintes.
-        save_to_local_buffer(data)
+        # Primeiro salva localmente. Assim, a leitura jÃ¡ fica
+        # preservada antes das operaÃ§Ãµes seguintes.
+        if START_AWS_MQTT_TO_INFLUX:
+            save_to_local_buffer(data)
 
-        # Mantém a gravação original no InfluxDB.
+        # MantÃ©m a gravaÃ§Ã£o original no InfluxDB.
         point = (
             Point("sensor_reading")
             .tag("machine", machine_id)
@@ -361,7 +375,7 @@ def on_message(client, userdata, message):
             record=point,
         )
 
-        # Mantém a lógica original de anomalias consecutivas.
+        # MantÃ©m a lÃ³gica original de anomalias consecutivas.
         if incident_active:
             consecutive_anomalies[machine_id] = (
                 consecutive_anomalies.get(machine_id, 0) + 1
@@ -406,21 +420,22 @@ def on_message(client, userdata, message):
 
             else:
                 print(
-                    f"Limite diário total de {MAX_INCIDENTS_PER_DAY} "
+                    f"Limite diÃ¡rio total de {MAX_INCIDENTS_PER_DAY} "
                     "incidentes atingido."
                 )
 
             incident_condition_active[machine_id] = True
 
         # Verifica se chegou o momento de enviar os lotes.
-        flush_bronze_batch()
+        if START_AWS_MQTT_TO_INFLUX:
+            flush_bronze_batch()
 
     except Exception as error:
         print(f"Erro ao processar mensagem: {error}")
 
 
 # ============================================================
-# INICIALIZAÇÃO
+# INICIALIZAÃ‡ÃƒO
 # ============================================================
 
 client = mqtt.Client(
@@ -432,9 +447,10 @@ client.on_message = on_message
 
 
 try:
-    # Recupera dados de execuções anteriores antes de receber
+    # Recupera dados de execuÃ§Ãµes anteriores antes de receber
     # novas leituras.
-    recover_pending_files()
+    if START_AWS_MQTT_TO_INFLUX:
+        recover_pending_files()
 
     print("Conectando ao Mosquitto...")
 
@@ -453,7 +469,8 @@ finally:
     print("[BUFFER LOCAL] Preparando envio final para a Bronze...")
 
     try:
-        flush_bronze_batch(force=True)
+        if START_AWS_MQTT_TO_INFLUX:
+            flush_bronze_batch(force=True)
     except Exception as error:
         print(f"[BUFFER LOCAL] Erro no envio final: {error}")
 
@@ -463,4 +480,4 @@ finally:
     influx_client.close()
 
     print("[BUFFER LOCAL] Verifique data/buffer/pending para "
-          "consultar eventuais lotes ainda não enviados.")
+          "consultar eventuais lotes ainda nÃ£o enviados.")

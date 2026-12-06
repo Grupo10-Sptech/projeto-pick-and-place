@@ -10,7 +10,8 @@ fail() { echo "[ERRO] $*" >&2; exit 1; }
 
 [[ "$EUID" -ne 0 ]] || fail "Execute como usuario normal, sem sudo. O script solicitara sudo quando necessario."
 [[ -f "$APP_DIR/package.json" ]] || fail "package.json nao encontrado. Execute dentro do repositorio clonado."
-[[ -f "$APP_DIR/src/server.js" ]] || fail "src/server.js nao encontrado."
+[[ -f "$APP_DIR/run_project.py" ]] || fail "run_project.py nao encontrado."
+[[ -f "$APP_DIR/requirements.txt" ]] || fail "requirements.txt nao encontrado."
 [[ -f "$APP_DIR/requirements-ec2.txt" ]] || fail "requirements-ec2.txt nao encontrado."
 [[ -f "$APP_DIR/scripts/eventhub_to_mqtt.py" ]] || fail "scripts/eventhub_to_mqtt.py nao encontrado."
 [[ -f "$APP_DIR/deploy/compose.production.yaml" ]] || fail "Compose de producao nao encontrado."
@@ -56,9 +57,9 @@ log "Instalando dependencias do backend"
 npm ci --omit=dev
 
 log "Preparando ambiente Python isolado do consumidor Azure"
-python3 -m venv .venv-eventhub
-.venv-eventhub/bin/python -m pip install --upgrade pip
-.venv-eventhub/bin/python -m pip install -r requirements-ec2.txt
+python3 -m venv .venv-backend
+.venv-backend/bin/python -m pip install --upgrade pip
+.venv-backend/bin/python -m pip install -r requirements.txt
 
 log "Validando configuracao do Docker Compose"
 sudo docker compose --env-file .env -f deploy/compose.production.yaml config --quiet
@@ -93,7 +94,8 @@ User=${APP_USER}
 Group=${APP_GROUP}
 WorkingDirectory=${APP_DIR}
 EnvironmentFile=${APP_DIR}/.env
-ExecStart=/usr/bin/node ${APP_DIR}/src/server.js
+Environment=PICK_AND_PLACE_NO_BROWSER=1
+ExecStart=${APP_DIR}/.venv-backend/bin/python ${APP_DIR}/run_project.py
 Restart=always
 RestartSec=10
 
@@ -114,7 +116,8 @@ Type=simple
 User=${APP_USER}
 Group=${APP_GROUP}
 WorkingDirectory=${APP_DIR}
-ExecStart=${APP_DIR}/.venv-eventhub/bin/python ${APP_DIR}/scripts/eventhub_to_mqtt.py
+EnvironmentFile=${APP_DIR}/.env
+ExecStart=${APP_DIR}/.venv-backend/bin/python ${APP_DIR}/scripts/eventhub_to_mqtt.py
 Restart=always
 RestartSec=10
 

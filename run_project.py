@@ -47,8 +47,8 @@ INFLUX_URL = "http://127.0.0.1:8086"
 INFLUX_ORG = "projeto-iot"
 INFLUX_BUCKET = "sensores"
 
-HTTP_HOST = "127.0.0.1"
-HTTP_PORT = 8000
+HTTP_HOST = os.environ.get("HTTP_HOST", "0.0.0.0")
+HTTP_PORT = int(os.environ.get("HTTP_PORT", "8000"))
 
 sample_lock = threading.Lock()
 live_samples = {machine_id: deque(maxlen=60) for machine_id in MACHINE_IDS}

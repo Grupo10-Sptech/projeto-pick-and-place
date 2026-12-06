@@ -1,0 +1,35 @@
+{
+    "JobMode":  "SCRIPT",
+    "JobRunQueuingEnabled":  false,
+    "Description":  "",
+    "Role":  "arn:aws:iam::099006666535:role/LabRole",
+    "ExecutionProperty":  {
+                              "MaxConcurrentRuns":  1
+                          },
+    "Command":  {
+                    "Name":  "glueetl",
+                    "ScriptLocation":  "s3://lakehouse-vibradata-silver/_scripts/glue_bronze_to_silver.py",
+                    "PythonVersion":  "3"
+                },
+    "DefaultArguments":  {
+                             "--enable-glue-datacatalog":  "",
+                             "--job-bookmark-option":  "job-bookmark-disable",
+                             "--TempDir":  "s3://lakehouse-vibradata-silver/_glue-temp/",
+                             "--BRONZE_PATH":  "s3://lakehouse-vibradata-bronze/telemetria_azure/",
+                             "--enable-metrics":  "",
+                             "--enable-spark-ui":  "true",
+                             "--spark-event-logs-path":  "s3://lakehouse-vibradata-silver/_glue-spark-ui/",
+                             "--enable-job-insights":  "true",
+                             "--REJECTED_PATH":  "s3://lakehouse-vibradata-silver/rejeitados_azure/",
+                             "--enable-observability-metrics":  "true",
+                             "--conf":  "spark.eventLog.rolling.enabled=true --conf spark.sql.catalog.glue_catalog.glue.skip-name-validation=true",
+                             "--job-language":  "python",
+                             "--SILVER_PATH":  "s3://lakehouse-vibradata-silver/telemetria_azure_silver/"
+                         },
+    "MaxRetries":  0,
+    "Timeout":  15,
+    "WorkerType":  "G.1X",
+    "NumberOfWorkers":  2,
+    "GlueVersion":  "5.0",
+    "ExecutionClass":  "STANDARD"
+}

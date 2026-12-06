@@ -1,0 +1,9 @@
+{
+    "--SILVER_PATH":  "s3://lakehouse-vibradata-silver/telemetria_azure_silver/",
+    "--GOLD_PATH":  "s3://lakehouse-vibradata-gold/gold_azure/",
+    "--DATABASE":  "iot_lakehouse",
+    "--TABLE":  "gold_azure",
+    "--ATHENA_OUTPUT":  "s3://lakehouse-vibradata-gold/athena-results/",
+    "--TempDir":  "s3://lakehouse-vibradata-gold/_glue-temp/",
+    "--job-language":  "python"
+}

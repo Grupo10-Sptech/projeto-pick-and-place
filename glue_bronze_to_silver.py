@@ -1,5 +1,6 @@
-
+﻿
 import sys
+import boto3
 
 from awsglue.context import GlueContext
 from awsglue.job import Job
@@ -275,15 +276,35 @@ chaves = [
     "timestamp_original"
 ]
 
-df_existing = (
-    spark.read
-    .option("basePath", SILVER_PATH)
-    .parquet(
-        f"{SILVER_PATH.rstrip('/')}/ano=*/mes=*/dia=*/id_maquina=*/*.parquet"
-    )
-    .select(*chaves)
-    .dropDuplicates(chaves)
+# Verifica se ja existem arquivos Parquet no layout esperado.
+silver_uri = SILVER_PATH.replace("s3://", "", 1)
+silver_bucket, _, silver_prefix = silver_uri.partition("/")
+
+s3 = boto3.client("s3")
+response = s3.list_objects_v2(
+    Bucket=silver_bucket,
+    Prefix=silver_prefix.rstrip("/") + "/ano=",
+    MaxKeys=1000
 )
+
+has_silver_parquet = any(
+    obj["Key"].endswith(".parquet")
+    for obj in response.get("Contents", [])
+)
+
+if has_silver_parquet:
+    df_existing = (
+        spark.read
+        .option("basePath", SILVER_PATH)
+        .parquet(
+            f"{SILVER_PATH.rstrip('/')}/ano=*/mes=*/dia=*/id_maquina=*/*.parquet"
+        )
+        .select(*chaves)
+        .dropDuplicates(chaves)
+    )
+else:
+    print("Silver sem Parquet no layout esperado. Iniciando carga.")
+    df_existing = df_silver.select(*chaves).limit(0)
 
 df_silver = df_silver.join(
     df_existing,
@@ -358,3 +379,4 @@ print("PROCESSAMENTO FINALIZADO")
 print("Validos:", valid_count)
 print("Rejeitados:", rejected_count)
 print("========================================")
+

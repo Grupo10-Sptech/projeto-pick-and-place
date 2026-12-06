@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+﻿import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -203,20 +203,10 @@ try {
   }
 
   if (!stopping) {
-    const startAwsMqttToInflux =
-      env.START_AWS_MQTT_TO_INFLUX?.trim().toLowerCase() !== "false";
-
-    if (startAwsMqttToInflux) {
-      console.log("Starting MQTT to InfluxDB/S3 consumer...");
-      startProcess(pythonCommand, [
-        path.join(projectRoot, "mqtt_to_influx.py")
-      ]);
-    } else {
-      console.log(
-        "AWS MQTT?S3 consumer disabled by START_AWS_MQTT_TO_INFLUX=false."
-      );
-    }
-
+    console.log("Starting local MQTT to InfluxDB consumer (direct S3 disabled)...");
+    startProcess(pythonCommand, [
+      path.join(projectRoot, "mqtt_to_influx.py")
+    ]);
     const azureDeviceConfigured =
       env.AZURE_IOTHUB_DEVICE_CONNECTION_STRING?.trim();
     const azureEventHubConfigured =

@@ -1,6 +1,7 @@
 ﻿
 import sys
 import boto3
+from copy import deepcopy
 
 from awsglue.context import GlueContext
 from awsglue.job import Job
@@ -8,6 +9,53 @@ from awsglue.utils import getResolvedOptions
 
 from pyspark.context import SparkContext
 from pyspark.sql import functions as F
+
+
+SILVER_DATABASE = "iot_lakehouse"
+SILVER_TABLE = "azure_silver"
+SILVER_PARTITION_KEYS = ["ano", "mes", "dia", "id_maquina"]
+
+
+def register_silver_partitions(partition_rows):
+    glue = boto3.client("glue")
+    table = glue.get_table(
+        DatabaseName=SILVER_DATABASE,
+        Name=SILVER_TABLE
+    )["Table"]
+    storage_descriptor = table["StorageDescriptor"]
+    partition_inputs = []
+
+    for row in partition_rows:
+        values = [str(row[key]) for key in SILVER_PARTITION_KEYS]
+        location = SILVER_PATH.rstrip("/") + "".join(
+            f"/{key}={value}"
+            for key, value in zip(SILVER_PARTITION_KEYS, values)
+        )
+        partition_descriptor = deepcopy(storage_descriptor)
+        partition_descriptor["Location"] = location
+        partition_inputs.append({
+            "Values": values,
+            "StorageDescriptor": partition_descriptor
+        })
+
+    for start in range(0, len(partition_inputs), 100):
+        response = glue.batch_create_partition(
+            DatabaseName=SILVER_DATABASE,
+            TableName=SILVER_TABLE,
+            PartitionInputList=partition_inputs[start:start + 100]
+        )
+        failures = [
+            error for error in response.get("Errors", [])
+            if error.get("ErrorDetail", {}).get("ErrorCode")
+            != "AlreadyExistsException"
+        ]
+        if failures:
+            raise RuntimeError(
+                "Falha ao registrar particoes Silver: "
+                + str(failures)
+            )
+
+    print("Particoes Silver registradas:", len(partition_inputs))
 
 
 # =========================================================
@@ -327,13 +375,18 @@ rejected_count = df_rejected.count()
 print("Registros validos:", valid_count)
 print("Registros rejeitados:", rejected_count)
 
+partition_rows = (
+    df_valid
+    .select(*SILVER_PARTITION_KEYS)
+    .distinct()
+    .collect()
+)
 
 # =========================================================
 # 11. GRAVACAO NO SILVER
 # =========================================================
 
 if valid_count > 0:
-
     (
         df_silver.write
         .mode("append")
@@ -349,6 +402,9 @@ if valid_count > 0:
     )
 
     print("Dados validos gravados no S3 Silver.")
+
+if partition_rows:
+    register_silver_partitions(partition_rows)
 
 
 # =========================================================

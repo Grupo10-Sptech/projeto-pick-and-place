@@ -8,9 +8,21 @@ const localInfluxToken = "pick-and-place-local-dev-token";
 const env = {
   ...process.env,
   INFLUX_TOKEN: localInfluxToken,
+  INFLUX_URL: "http://127.0.0.1:8086",
+  INFLUX_ORG: "projeto-iot",
+  INFLUX_BUCKET: "sensores",
+  HTTP_PORT: "8000",
+  MQTT_URL: "mqtt://127.0.0.1:1884",
   MQTT_PORT: "1884",
-  AZURE_S3_PREFIX: "telemetria_azure/",
-  S3_BUCKET_BRONZE: "lakehouse-vibradata-bronze",
+  INCIDENT_DATA_SOURCE: process.env.INCIDENT_DATA_SOURCE || "influx",
+  INCIDENT_QUERY_CACHE_SECONDS:
+    process.env.INCIDENT_QUERY_CACHE_SECONDS || "10",
+  START_AWS_MQTT_TO_INFLUX:
+    process.env.START_AWS_MQTT_TO_INFLUX || "false",
+  AZURE_S3_PREFIX:
+    process.env.AZURE_S3_PREFIX || "telemetria_azure/",
+  S3_BUCKET_BRONZE:
+    process.env.S3_BUCKET_BRONZE || "lakehouse-vibradata-bronze",
   AZURE_EVENTHUB_CONSUMER_GROUP: "s3-bronze-consumer",
   PICK_AND_PLACE_NO_BROWSER: "1"
 };
@@ -35,8 +47,18 @@ function sleep(milliseconds) {
 async function waitForBackend() {
   for (let attempt = 0; attempt < 120 && !stopping; attempt += 1) {
     try {
-      const response = await fetch("http://127.0.0.1:8000/api/auth/me");
-      if (response.status === 401 || response.ok) return;
+      const response = await fetch(
+        `http://127.0.0.1:${env.HTTP_PORT}/api/health`
+      );
+      if (response.ok) {
+        const payload = await response.json();
+        if (
+          payload.status === "ok" &&
+          payload.service === "pick-and-place-api"
+        ) {
+          return;
+        }
+      }
     } catch {
       // The Python server may still be starting.
     }
@@ -203,7 +225,13 @@ try {
   }
 
   if (!stopping) {
-    console.log("Starting local MQTT to InfluxDB consumer (direct S3 disabled)...");
+    const directS3Status =
+      env.START_AWS_MQTT_TO_INFLUX.trim().toLowerCase() === "false"
+        ? "disabled"
+        : "enabled";
+    console.log(
+      `Starting local MQTT to InfluxDB consumer (direct S3 ${directS3Status})...`
+    );
     startProcess(pythonCommand, [
       path.join(projectRoot, "mqtt_to_influx.py")
     ]);

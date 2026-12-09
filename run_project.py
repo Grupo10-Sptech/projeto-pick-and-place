@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import paho.mqtt.client as mqtt
@@ -28,7 +28,12 @@ from auth import (
 )
 from incident_report import build_incidents_workbook
 from machine_catalog import MACHINE_IDS, MACHINE_NAMES
-from management_api import get_management_data
+from management_api import (
+    get_alert_summary,
+    get_incident_data_source,
+    get_incidents,
+    get_management_data,
+)
 from scripts.incident_schedule import build_live_incident_schedule
 from scripts.seed_demo_data import seed_demo_data
 from scripts.simulate_sensors import (
@@ -38,17 +43,31 @@ from scripts.simulate_sensors import (
 )
 
 ROOT = Path(__file__).resolve().parent
+STATIC_ROOT = Path(
+    os.environ.get(
+        "STATIC_ROOT",
+        str(ROOT / "dist" if (ROOT / "dist").is_dir() else ROOT),
+    )
+)
 
 MQTT_HOST = "127.0.0.1"
-MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+MQTT_URL = os.environ.get("MQTT_URL")
+if MQTT_URL:
+    parsed_mqtt_url = urlsplit(MQTT_URL)
+    if parsed_mqtt_url.scheme != "mqtt" or not parsed_mqtt_url.hostname:
+        raise RuntimeError("MQTT_URL deve ser uma URL mqtt válida.")
+    MQTT_HOST = parsed_mqtt_url.hostname
+    MQTT_PORT = parsed_mqtt_url.port or 1883
+else:
+    MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 MQTT_TOPIC = "projeto-iot/sensores/pick-and-place-01"
 
-INFLUX_URL = "http://127.0.0.1:8086"
-INFLUX_ORG = "projeto-iot"
-INFLUX_BUCKET = "sensores"
+INFLUX_URL = os.environ.get("INFLUX_URL", "http://127.0.0.1:8086")
+INFLUX_ORG = os.environ.get("INFLUX_ORG", "projeto-iot")
+INFLUX_BUCKET = os.environ.get("INFLUX_BUCKET", "sensores")
 
 HTTP_HOST = os.environ.get("HTTP_HOST", "0.0.0.0")
-HTTP_PORT = int(os.environ.get("HTTP_PORT", "8000"))
+HTTP_PORT = int(os.environ.get("HTTP_PORT", os.environ.get("PORT", "8000")))
 
 sample_lock = threading.Lock()
 live_samples = {machine_id: deque(maxlen=60) for machine_id in MACHINE_IDS}
@@ -57,7 +76,7 @@ live_sample_count = {machine_id: 0 for machine_id in MACHINE_IDS}
 
 class ProjectRequestHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=str(ROOT), **kwargs)
+        super().__init__(*args, directory=str(STATIC_ROOT), **kwargs)
 
     def log_message(self, format, *args):
         pass
@@ -125,6 +144,10 @@ class ProjectRequestHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         route = self.path.split("?", 1)[0]
 
+        if route == "/api/health":
+            self.send_json({"status": "ok", "service": "pick-and-place-api"})
+            return
+
         if route in ("/", "/index.html", "/historico.html", "/gerencial.html",
                      "/login.html", "/cadastro.html"):
             user = self.get_current_user()
@@ -161,67 +184,12 @@ class ProjectRequestHandler(SimpleHTTPRequestHandler):
         if route == "/api/alerts/count":
             if not self.require_role():
                 return
-            token = os.environ.get("INFLUX_TOKEN")
-            if not token:
-                self.send_json({"error": "INFLUX_TOKEN não configurado."}, 503)
-                return
-
-            query = f'''from(bucket: "{INFLUX_BUCKET}")
-  |> range(start: 0)
-  |> filter(fn: (r) => r._measurement == "sensor_incident")
-  |> filter(fn: (r) => r._field == "incident")
-  |> group()
-  |> count()'''
-            recent_incidents_query = f'''from(bucket: "{INFLUX_BUCKET}")
-  |> range(start: -30d)
-  |> filter(fn: (r) => r._measurement == "sensor_incident")
-  |> filter(fn: (r) => r._field == "incident")
-  |> keep(columns: ["_time", "machine", "reason"])
-  |> group()
-  |> sort(columns: ["_time"], desc: true)
-  |> limit(n: 10)'''
             try:
-                with InfluxDBClient(
-                    url=INFLUX_URL,
-                    token=token,
-                    org=INFLUX_ORG,
-                ) as client:
-                    query_api = client.query_api()
-                    tables = query_api.query(query, org=INFLUX_ORG)
-                    recent_incident_tables = query_api.query(
-                        recent_incidents_query,
-                        org=INFLUX_ORG,
-                    )
-                count = sum(
-                    int(record.get_value())
-                    for table in tables
-                    for record in table.records
-                )
-                incidents = []
-                for table in recent_incident_tables:
-                    for record in table.records:
-                        machine_id = record.values.get("machine")
-                        incidents.append({
-                            "timestamp": record.get_time().isoformat().replace(
-                                "+00:00",
-                                "Z",
-                            ),
-                            "machine_name": MACHINE_NAMES.get(
-                                machine_id,
-                                "Máquina não identificada",
-                            ),
-                            "reason": record.values.get("reason") or "incidente",
-                        })
-
-                incidents.sort(
-                    key=lambda incident: incident["timestamp"],
-                    reverse=True,
-                )
-                self.send_json({"count": count, "incidents": incidents})
+                self.send_json(get_alert_summary())
             except Exception as error:
                 print(f"Erro ao consultar alertas e incidentes recentes: {error}")
                 self.send_json({
-                    "error": "Não foi possível consultar os alertas recentes."
+                    "error": "Não foi possível consultar os alertas recentes.",
                 }, 503)
             return
 
@@ -267,54 +235,31 @@ class ProjectRequestHandler(SimpleHTTPRequestHandler):
         if route == "/api/incidents":
             if not self.require_role("analyst"):
                 return
-            token = os.environ.get("INFLUX_TOKEN")
-
-            if not token:
-                self.send_json({
-                    "error": "INFLUX_TOKEN não está configurado no processo do dashboard."
-                }, 503)
-                return
-
             local_timezone = ZoneInfo("America/Sao_Paulo")
             today = datetime.now(local_timezone).date()
             day_start = datetime.combine(today, datetime.min.time(), local_timezone)
             day_end = day_start + timedelta(days=1)
-            start_utc = day_start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            stop_utc = day_end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-            query = f'''from(bucket: "{INFLUX_BUCKET}")
-  |> range(start: {start_utc}, stop: {stop_utc})
-  |> filter(fn: (r) => r._measurement == "sensor_incident")
-  |> pivot(rowKey: ["_time", "machine", "reason"], columnKey: ["_field"], valueColumn: "_value")
-  |> keep(columns: ["_time", "machine", "reason", "temperature", "vibration"])
-  |> sort(columns: ["_time"], desc: true)'''
 
             try:
-                with InfluxDBClient(
-                    url=INFLUX_URL,
-                    token=token,
-                    org=INFLUX_ORG,
-                ) as client:
-                    tables = client.query_api().query(query, org=INFLUX_ORG)
-
                 incidents_result = []
-
-                for table in tables:
-                    for record in table.records:
-                        timestamp = record.get_time()
-                        values = record.values
-
-                        incidents_result.append({
-                            "timestamp": timestamp.isoformat().replace("+00:00", "Z"),
-                            "machine": values.get("machine", "Não identificado"),
-                            "machine_name": MACHINE_NAMES.get(
-                                values.get("machine"),
-                                "Máquina não identificada",
-                            ),
-                            "reason": values.get("reason", "incidente"),
-                            "temperature": float(values.get("temperature", 0)),
-                            "vibration": float(values.get("vibration", 0)),
-                        })
+                for incident in get_incidents(day_start, day_end):
+                    timestamp = datetime.fromisoformat(
+                        incident["time"].replace("Z", "+00:00")
+                    )
+                    if timestamp.tzinfo is None:
+                        timestamp = timestamp.replace(tzinfo=local_timezone)
+                    machine_id = incident["machine"]
+                    incidents_result.append({
+                        "timestamp": timestamp.isoformat().replace("+00:00", "Z"),
+                        "machine": machine_id,
+                        "machine_name": MACHINE_NAMES.get(
+                            machine_id,
+                            "Máquina não identificada",
+                        ),
+                        "reason": incident["reason"],
+                        "temperature": float(incident["temperature"] or 0),
+                        "vibration": float(incident["vibration"] or 0),
+                    })
 
                 self.send_json({
                     "date": today.isoformat(),
@@ -322,20 +267,15 @@ class ProjectRequestHandler(SimpleHTTPRequestHandler):
                 })
 
             except Exception as error:
-                print(f"Erro ao consultar incidentes no InfluxDB: {error}")
+                print(f"Erro ao consultar incidentes: {error}")
                 self.send_json({
-                    "error": "Não foi possível consultar o histórico no InfluxDB."
+                    "error": "Não foi possível consultar o histórico de incidentes.",
                 }, 500)
 
             return
 
         if route == "/api/incidents/report":
             if not self.require_role("analyst"):
-                return
-
-            token = os.environ.get("INFLUX_TOKEN")
-            if not token:
-                self.send_json({"error": "INFLUX_TOKEN não configurado."}, 503)
                 return
 
             local_timezone = ZoneInfo("America/Sao_Paulo")
@@ -347,33 +287,9 @@ class ProjectRequestHandler(SimpleHTTPRequestHandler):
                 second=0,
                 microsecond=0,
             )
-            start_utc = month_start.astimezone(timezone.utc).isoformat().replace(
-                "+00:00",
-                "Z",
-            )
-            stop_utc = now.astimezone(timezone.utc).isoformat().replace(
-                "+00:00",
-                "Z",
-            )
-            query = f'''from(bucket: "{INFLUX_BUCKET}")
-  |> range(start: {start_utc}, stop: {stop_utc})
-  |> filter(fn: (r) => r._measurement == "sensor_incident")
-  |> pivot(rowKey: ["_time", "machine", "reason"], columnKey: ["_field"], valueColumn: "_value")
-  |> keep(columns: ["_time", "machine", "reason", "temperature", "vibration"])
-  |> sort(columns: ["_time"], desc: true)'''
 
             try:
-                with InfluxDBClient(
-                    url=INFLUX_URL,
-                    token=token,
-                    org=INFLUX_ORG,
-                ) as client:
-                    tables = client.query_api().query(query, org=INFLUX_ORG)
-                records = [
-                    record
-                    for table in tables
-                    for record in table.records
-                ]
+                records = get_incidents(month_start, now)
                 workbook = build_incidents_workbook(records, local_timezone)
                 self.send_response(200)
                 self.send_header(
@@ -408,29 +324,16 @@ class ProjectRequestHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": "Máquina inválida."}, 400)
             return
 
-        with sample_lock:
-            samples = list(live_samples[machine_id])
-            sample_count = live_sample_count[machine_id]
-
-        if not samples:
-            self.send_error(503, "Leituras dos sensores ainda não disponíveis")
-            return
-
         try:
-            machine_stops_today = get_machine_stops_today_count(machine_id)
+            sensor_data = get_sensor_dashboard_data(machine_id)
         except Exception as error:
-            print(f"Erro ao consultar paradas da máquina no InfluxDB: {error}")
+            print(f"Erro ao consultar as leituras da máquina: {error}")
             self.send_json({
-                "error": "Não foi possível consultar as paradas da máquina."
+                "error": "Não foi possível consultar as leituras da máquina."
             }, 503)
             return
 
-        self.send_json({
-            "machine": machine_id,
-            "samples": samples,
-            "total_samples": sample_count,
-            "machine_stops_today": machine_stops_today,
-        })
+        self.send_json(sensor_data)
 
     def do_POST(self):
         route = self.path.split("?", 1)[0]
@@ -500,6 +403,18 @@ class ProjectRequestHandler(SimpleHTTPRequestHandler):
 
 
 def get_machine_stops_today_count(machine_id):
+    if get_incident_data_source() == "athena":
+        local_timezone = ZoneInfo("America/Sao_Paulo")
+        today = datetime.now(local_timezone).date()
+        start = datetime.combine(today, datetime.min.time(), local_timezone)
+        stop = start + timedelta(days=1)
+        incidents = get_incidents(start, stop)
+        return sum(
+            incident["machine"] == machine_id
+            and incident["reason"] == "temperatura_e_vibracao"
+            for incident in incidents
+        )
+
     token = os.environ.get("INFLUX_TOKEN")
     if not token:
         raise RuntimeError("INFLUX_TOKEN não configurado.")
@@ -572,6 +487,87 @@ def get_recent_chart_data(machine_id):
             })
 
     return {"machine": machine_id, "samples": samples}
+
+
+def get_live_sensor_data(machine_id):
+    token = os.environ.get("INFLUX_TOKEN")
+    if not token:
+        raise RuntimeError("INFLUX_TOKEN não configurado.")
+
+    samples_query = f'''from(bucket: "{INFLUX_BUCKET}")
+  |> range(start: -24h)
+  |> filter(fn: (r) => r._measurement == "sensor_reading")
+  |> filter(fn: (r) => r.machine == "{machine_id}")
+  |> filter(fn: (r) => r._field == "temperature" or r._field == "vibration")
+  |> pivot(rowKey: ["_time", "machine"], columnKey: ["_field"], valueColumn: "_value")
+  |> filter(fn: (r) => exists r.temperature and exists r.vibration)
+  |> group()
+  |> sort(columns: ["_time"], desc: true)
+  |> limit(n: 60)
+  |> sort(columns: ["_time"])'''
+    count_query = f'''from(bucket: "{INFLUX_BUCKET}")
+  |> range(start: -24h)
+  |> filter(fn: (r) => r._measurement == "sensor_reading")
+  |> filter(fn: (r) => r.machine == "{machine_id}")
+  |> filter(fn: (r) => r._field == "temperature")
+  |> group()
+  |> count()'''
+
+    with InfluxDBClient(
+        url=INFLUX_URL,
+        token=token,
+        org=INFLUX_ORG,
+    ) as client:
+        query_api = client.query_api()
+        sample_tables = query_api.query(samples_query, org=INFLUX_ORG)
+        count_tables = query_api.query(count_query, org=INFLUX_ORG)
+
+    samples = []
+    for table in sample_tables:
+        for record in table.records:
+            values = record.values
+            timestamp = record.get_time()
+            temperature = values.get("temperature")
+            vibration = values.get("vibration")
+            if timestamp is None or temperature is None or vibration is None:
+                continue
+            samples.append({
+                "timestamp": timestamp.isoformat().replace("+00:00", "Z"),
+                "temperature": float(temperature),
+                "vibration": float(vibration),
+                "temperature_threshold": TEMPERATURE_THRESHOLD_C,
+                "vibration_threshold": VIBRATION_THRESHOLD_G,
+            })
+
+    samples.sort(key=lambda sample: sample["timestamp"])
+    total_samples = sum(
+        int(record.get_value())
+        for table in count_tables
+        for record in table.records
+    )
+    first_sequence = max(total_samples - len(samples), 0) + 1
+    for index, sample in enumerate(samples):
+        sample["sequence"] = first_sequence + index
+
+    return {"samples": samples, "total_samples": total_samples}
+
+
+def get_sensor_dashboard_data(machine_id):
+    sensor_data = get_live_sensor_data(machine_id)
+    if not sensor_data["samples"]:
+        raise RuntimeError("Não há leituras recentes disponíveis para a máquina.")
+
+    response = {"machine": machine_id, **sensor_data}
+    try:
+        response["machine_stops_today"] = get_machine_stops_today_count(
+            machine_id
+        )
+    except Exception as error:
+        print(f"Erro ao consultar paradas da máquina: {error}")
+        response["machine_stops_error"] = (
+            "Contagem de paradas indisponível."
+        )
+    return response
 
 
 def generate_samples(stop_event, mqtt_client):

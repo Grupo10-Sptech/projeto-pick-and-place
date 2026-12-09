@@ -1,3 +1,4 @@
+import Chart from "chart.js/auto";
 import { requireDashboardRole } from "./auth.js";
 import {
   startAlertCountPolling,
@@ -230,7 +231,7 @@ let sampleCount = 0;
 let livePollTimeout;
 let minutePollTimeout;
 
-function updateLiveWindow(samples, totalSamples, machineStopsToday) {
+function updateLiveWindow(samples, totalSamples, machineStopsToday, machineStopsError) {
   const recentSamples = samples.slice(-maxChartSamples);
   const timestamps = recentSamples.map((sample) => sample.timestamp);
   const labels = recentSamples.map((sample) => new Date(sample.timestamp).toLocaleTimeString('pt-BR'));
@@ -248,7 +249,7 @@ function updateLiveWindow(samples, totalSamples, machineStopsToday) {
     : '--';
   document.getElementById('machineStopsHelp').textContent = Number.isInteger(machineStopsToday)
     ? 'Ocorrências combinadas: temperatura + vibração'
-    : 'Reinicie o servidor para ativar';
+    : machineStopsError || 'Contagem de paradas indisponível';
   updateSummary(sampleCount);
   updateKpis(timestamps, temperatureValues, vibrationValues);
   tempChart.update('none');
@@ -266,24 +267,49 @@ async function pollLiveSample() {
     if (!response.ok) throw new Error(`Erro ao coletar leitura: ${response.status}`);
     const payload = await response.json();
     const hasMachineStopsCount = Number.isInteger(payload.machine_stops_today) && payload.machine_stops_today >= 0;
-    if (
-      !Array.isArray(payload.samples) ||
-      payload.samples.length === 0 ||
-      !Number.isFinite(payload.total_samples) ||
-      (payload.machine_stops_today !== undefined && !hasMachineStopsCount) ||
-      !payload.samples.every((sample) =>
-        Number.isFinite(sample.sequence) &&
-        Number.isFinite(sample.temperature) &&
-        Number.isFinite(sample.vibration) &&
-        Number.isFinite(sample.temperature_threshold) &&
-        Number.isFinite(sample.vibration_threshold)
-      )
-    ) {
-      throw new Error('Resposta inválida recebida dos sensores.');
+    const invalidFields = [];
+
+    if (!Array.isArray(payload.samples)) {
+      invalidFields.push('samples');
+    } else if (payload.samples.length === 0) {
+      invalidFields.push('samples vazio');
+    } else {
+      const sampleFields = [
+        'sequence',
+        'temperature',
+        'vibration',
+        'temperature_threshold',
+        'vibration_threshold'
+      ];
+      const invalidSampleIndex = payload.samples.findIndex((sample) =>
+        !sample ||
+        sampleFields.some((field) => !Number.isFinite(sample[field]))
+      );
+      if (invalidSampleIndex !== -1) {
+        const sample = payload.samples[invalidSampleIndex];
+        const fields = sample
+          ? sampleFields.filter((field) => !Number.isFinite(sample[field]))
+          : ['objeto'];
+        invalidFields.push(`samples[${invalidSampleIndex}]: ${fields.join(', ')}`);
+      }
+    }
+    if (!Number.isFinite(payload.total_samples)) invalidFields.push('total_samples');
+    if (payload.machine_stops_today !== undefined && !hasMachineStopsCount) {
+      invalidFields.push('machine_stops_today');
+    }
+    if (invalidFields.length) {
+      throw new Error(
+        `Resposta inválida recebida dos sensores: ${invalidFields.join('; ')}.`
+      );
     }
 
     updateSystemStatus(true);
-    updateLiveWindow(payload.samples, payload.total_samples, hasMachineStopsCount ? payload.machine_stops_today : null);
+    updateLiveWindow(
+      payload.samples,
+      payload.total_samples,
+      hasMachineStopsCount ? payload.machine_stops_today : null,
+      payload.machine_stops_error
+    );
   } catch (error) {
     console.error(error);
     updateSystemStatus(false);

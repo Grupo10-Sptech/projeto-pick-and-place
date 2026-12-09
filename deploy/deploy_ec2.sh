@@ -53,8 +53,10 @@ fi
 NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])')"
 [[ "$NODE_MAJOR" -ge 22 ]] || fail "Node.js 22 ou superior e necessario."
 
-log "Instalando dependencias do backend"
-npm ci --omit=dev
+log "Instalando dependencias e compilando a interface web"
+npm ci
+npm run build
+npm prune --omit=dev
 
 log "Preparando ambiente Python isolado do consumidor Azure"
 python3 -m venv .venv-backend
@@ -127,8 +129,10 @@ UNIT
 
 log "Habilitando e iniciando os servicos"
 sudo systemctl daemon-reload
-sudo systemctl enable --now pick-and-place-backend.service
-sudo systemctl enable --now pick-and-place-eventhub.service
+sudo systemctl enable pick-and-place-backend.service
+sudo systemctl enable pick-and-place-eventhub.service
+sudo systemctl restart pick-and-place-backend.service
+sudo systemctl restart pick-and-place-eventhub.service
 
 log "Implantacao concluida"
 echo

@@ -1,3 +1,4 @@
+from datetime import datetime
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
@@ -21,16 +22,22 @@ def build_incidents_workbook(records, local_timezone: ZoneInfo) -> bytes:
     ])
 
     for record in records:
-        values = record.values
-        timestamp = record.get_time().astimezone(local_timezone).replace(tzinfo=None)
-        machine_id = values.get("machine")
-        reason = values.get("reason", "")
+        timestamp = datetime.fromisoformat(
+            record["time"].replace("Z", "+00:00")
+        )
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=local_timezone)
+        else:
+            timestamp = timestamp.astimezone(local_timezone)
+        timestamp = timestamp.replace(tzinfo=None)
+        machine_id = record.get("machine")
+        reason = record.get("reason", "")
 
         worksheet.append([
             timestamp,
             MACHINE_NAMES.get(machine_id, machine_id or "Máquina não identificada"),
-            values.get("temperature"),
-            values.get("vibration"),
+            record.get("temperature"),
+            record.get("vibration"),
             "Sim" if reason == "temperatura_e_vibracao" else "Não",
         ])
 

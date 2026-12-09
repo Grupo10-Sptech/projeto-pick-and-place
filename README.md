@@ -56,6 +56,14 @@ Os dados do InfluxDB ficam em volumes Docker e são preservados ao encerrar `npm
 
 Incidentes novos são gravados diretamente no InfluxDB pelo consumidor MQTT. Histórico, contadores e indicadores também são consultados no banco; o simulador não cria nem atualiza `data/incidents.json`. Se esse arquivo existir de uma execução anterior, ele permanece como arquivo legado e não é mais utilizado.
 
+Por padrão, `npm run dev` usa o InfluxDB local para o histórico, os alertas e o painel gerencial; assim, o modo de demonstração não depende de credenciais AWS. Para consultar os incidentes publicados no S3, configure `INCIDENT_DATA_SOURCE=athena` no `.env`, com credenciais AWS, tabela Gold e `ATHENA_OUTPUT` válidos. Os incidentes só aparecem depois de os jobs Glue processarem o lote até Gold. O backend mantém os resultados dessas consultas em cache por 10 segundos no desenvolvimento.
+
+Na implantação AWS, os triggers Glue processam telemetria e incidentes a cada 10 minutos; o trigger Gold de incidentes é executado após o Bronze→Silver concluir com sucesso. O job de telemetria registra no Glue Data Catalog as partições Silver que acabou de gravar, permitindo que o Athena consulte os novos arquivos Parquet sem reparo manual. Esses jobs recorrentes geram custos AWS; se os triggers forem desativados, novos arquivos permanecem no S3 Bronze até o próximo processamento.
+
+Os indicadores de produção e os gráficos recentes usam a mesma fonte de leituras no InfluxDB. A falha na consulta de paradas não bloqueia a atualização dos sensores; nesse caso, a contagem de paradas é exibida como indisponível e o erro fica registrado no log do backend.
+
+O consumidor MQTT local grava no InfluxDB, mas não envia os mesmos dados diretamente ao S3 por padrão. Para habilitar também esse envio, configure `START_AWS_MQTT_TO_INFLUX=true`. A ingestão Azure→S3 é separada e só inicia quando as duas connection strings Azure necessárias estão configuradas.
+
 ### Dados de demonstração das máquinas
 
 O projeto simula 10 máquinas, cada uma com leituras independentes de temperatura e vibração sincronizadas no mesmo instante. Ao iniciar com o bucket vazio, o backend carrega sete dias de leituras a cada cinco minutos e gera aleatoriamente de um a cinco incidentes por dia, distribuídos entre máquinas e sensores. A simulação ao vivo segue a mesma regra: pelo menos um e no máximo cinco incidentes por dia no conjunto das máquinas. Incidentes ao vivo exigem cinco leituras anormais consecutivas.

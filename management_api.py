@@ -1,10 +1,14 @@
 import os
+import threading
 import time
 from collections import Counter
-from datetime import datetime, time as day_time, timedelta
+from datetime import datetime, time as day_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import boto3
+from influxdb_client import InfluxDBClient
+
+from machine_catalog import MACHINE_NAMES
 
 VALID_PERIODS = ("24h", "7d", "30d", "90d")
 PERIOD_DURATIONS = {
@@ -16,6 +20,43 @@ PERIOD_DURATIONS = {
 PLANNED_HOURS_PER_DAY = 20
 DOWNTIME_COST_PER_INCIDENT = 150
 LOCAL_TIMEZONE = ZoneInfo("America/Sao_Paulo")
+INFLUX_URL = os.getenv("INFLUX_URL", "http://127.0.0.1:8086")
+INFLUX_ORG = os.getenv("INFLUX_ORG", "projeto-iot")
+INFLUX_BUCKET = os.getenv("INFLUX_BUCKET", "sensores")
+INCIDENT_QUERY_CACHE_SECONDS = max(
+    0,
+    int(os.getenv("INCIDENT_QUERY_CACHE_SECONDS", "30")),
+)
+
+_query_cache = {}
+_query_cache_lock = threading.Lock()
+
+
+def get_incident_data_source():
+    source = os.getenv("INCIDENT_DATA_SOURCE", "athena").strip().lower()
+    if source not in ("athena", "influx"):
+        raise RuntimeError(
+            "INCIDENT_DATA_SOURCE deve ser 'athena' ou 'influx'."
+        )
+    return source
+
+
+def _cached_query(key, query):
+    if INCIDENT_QUERY_CACHE_SECONDS == 0:
+        return query()
+
+    now = time.monotonic()
+    with _query_cache_lock:
+        cached = _query_cache.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        result = query()
+        _query_cache[key] = (
+            time.monotonic() + INCIDENT_QUERY_CACHE_SECONDS,
+            result,
+        )
+        return result
 
 
 def _athena_client():
@@ -71,18 +112,24 @@ def _run_athena(query):
     return rows
 
 
-def _load_incidents(start_time, end_time):
+def _format_athena_time(value):
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=LOCAL_TIMEZONE)
+    else:
+        value = value.astimezone(LOCAL_TIMEZONE)
+    return value.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _load_athena_incidents(start_time, end_time):
     database = os.getenv("GLUE_DATABASE", "iot_lakehouse")
     table = os.getenv("GOLD_INCIDENTS_TABLE", "gold_azure_incidents")
-    # Timestamp in the incident Gold table is stored as local wall time
-    # after Glue applies America/Sao_Paulo.
-    start_sql = start_time.strftime("%Y-%m-%d %H:%M:%S")
-    end_sql = end_time.strftime("%Y-%m-%d %H:%M:%S")
+    start_sql = _format_athena_time(start_time)
+    end_sql = _format_athena_time(end_time)
     query = f"""
-SELECT machine_id, event_time, reason
+SELECT machine_id, event_time, reason, temperature, vibration
 FROM {database}.{table}
 WHERE event_time >= TIMESTAMP '{start_sql}'
-  AND event_time <= TIMESTAMP '{end_sql}'
+  AND event_time < TIMESTAMP '{end_sql}'
 ORDER BY event_time DESC
 """
     records = []
@@ -93,8 +140,181 @@ ORDER BY event_time DESC
             "machine": values[0] or "Não informado",
             "time": values[1],
             "reason": values[2] or "Não informado",
+            "temperature": float(values[3]) if len(values) > 3 and values[3] else None,
+            "vibration": float(values[4]) if len(values) > 4 and values[4] else None,
         })
     return records
+
+
+def _format_flux_time(value):
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=LOCAL_TIMEZONE)
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _load_influx_incidents(start_time, end_time):
+    token = os.getenv("INFLUX_TOKEN")
+    if not token:
+        raise RuntimeError("INFLUX_TOKEN não configurado.")
+
+    start = _format_flux_time(start_time)
+    stop = _format_flux_time(end_time)
+    query = f'''from(bucket: "{INFLUX_BUCKET}")
+  |> range(start: {start}, stop: {stop})
+  |> filter(fn: (r) => r._measurement == "sensor_incident")
+  |> filter(fn: (r) =>
+    r._field == "incident" or
+    r._field == "temperature" or
+    r._field == "vibration"
+  )
+  |> pivot(
+    rowKey: ["_time", "machine", "reason"],
+    columnKey: ["_field"],
+    valueColumn: "_value"
+  )
+  |> filter(fn: (r) => exists r.incident)
+  |> sort(columns: ["_time"], desc: true)'''
+
+    with InfluxDBClient(
+        url=INFLUX_URL,
+        token=token,
+        org=INFLUX_ORG,
+    ) as client:
+        tables = client.query_api().query(query, org=INFLUX_ORG)
+
+    records = []
+    for table in tables:
+        for record in table.records:
+            values = record.values
+            timestamp = record.get_time()
+            if timestamp is None:
+                continue
+            records.append({
+                "machine": values.get("machine") or "Não informado",
+                "time": timestamp.isoformat().replace("+00:00", "Z"),
+                "reason": values.get("reason") or "Não informado",
+                "temperature": values.get("temperature"),
+                "vibration": values.get("vibration"),
+            })
+    return records
+
+
+def get_incidents(start_time, end_time):
+    source = get_incident_data_source()
+    key = (
+        "incidents",
+        source,
+        _format_athena_time(start_time),
+        _format_athena_time(end_time),
+    )
+
+    def load():
+        if source == "athena":
+            return _load_athena_incidents(start_time, end_time)
+        return _load_influx_incidents(start_time, end_time)
+
+    return _cached_query(key, load)
+
+
+def _load_athena_alert_summary():
+    database = os.getenv("GLUE_DATABASE", "iot_lakehouse")
+    table = os.getenv("GOLD_INCIDENTS_TABLE", "gold_azure_incidents")
+    count_rows = _run_athena(
+        f"SELECT COUNT(*) FROM {database}.{table}"
+    )
+    count = int(count_rows[0][0]) if count_rows and count_rows[0][0] else 0
+
+    recent_start = datetime.now(LOCAL_TIMEZONE) - timedelta(days=30)
+    recent_start_sql = _format_athena_time(recent_start)
+    query = f"""
+SELECT machine_id, event_time, reason
+FROM {database}.{table}
+WHERE event_time >= TIMESTAMP '{recent_start_sql}'
+ORDER BY event_time DESC
+LIMIT 10
+"""
+    incidents = []
+    for values in _run_athena(query):
+        if len(values) < 3 or not values[1]:
+            continue
+        machine = values[0] or "Não informado"
+        incidents.append({
+            "timestamp": values[1],
+            "machine_name": MACHINE_NAMES.get(
+                machine,
+                "Máquina não identificada",
+            ),
+            "reason": values[2] or "incidente",
+        })
+    return {"count": count, "incidents": incidents}
+
+
+def _load_influx_alert_summary():
+    token = os.getenv("INFLUX_TOKEN")
+    if not token:
+        raise RuntimeError("INFLUX_TOKEN não configurado.")
+
+    count_query = f'''from(bucket: "{INFLUX_BUCKET}")
+  |> range(start: 0)
+  |> filter(fn: (r) => r._measurement == "sensor_incident")
+  |> filter(fn: (r) => r._field == "incident")
+  |> group()
+  |> count()'''
+    recent_query = f'''from(bucket: "{INFLUX_BUCKET}")
+  |> range(start: -30d)
+  |> filter(fn: (r) => r._measurement == "sensor_incident")
+  |> filter(fn: (r) => r._field == "incident")
+  |> keep(columns: ["_time", "machine", "reason"])
+  |> group()
+  |> sort(columns: ["_time"], desc: true)
+  |> limit(n: 10)'''
+
+    with InfluxDBClient(
+        url=INFLUX_URL,
+        token=token,
+        org=INFLUX_ORG,
+    ) as client:
+        query_api = client.query_api()
+        count_tables = query_api.query(count_query, org=INFLUX_ORG)
+        recent_tables = query_api.query(recent_query, org=INFLUX_ORG)
+
+    count = sum(
+        int(record.get_value())
+        for table in count_tables
+        for record in table.records
+    )
+    incidents = []
+    for table in recent_tables:
+        for record in table.records:
+            machine = record.values.get("machine")
+            incidents.append({
+                "timestamp": record.get_time().isoformat().replace("+00:00", "Z"),
+                "machine_name": MACHINE_NAMES.get(
+                    machine,
+                    "Máquina não identificada",
+                ),
+                "reason": record.values.get("reason") or "incidente",
+            })
+    incidents.sort(
+        key=lambda incident: incident["timestamp"],
+        reverse=True,
+    )
+    return {"count": count, "incidents": incidents}
+
+
+def get_alert_summary():
+    source = get_incident_data_source()
+    key = ("alert-summary", source)
+    loader = (
+        _load_athena_alert_summary
+        if source == "athena"
+        else _load_influx_alert_summary
+    )
+    return _cached_query(key, loader)
 
 
 def get_management_data(period):
@@ -103,7 +323,7 @@ def get_management_data(period):
 
     end_time = datetime.now(LOCAL_TIMEZONE)
     start_time = end_time - PERIOD_DURATIONS[period]
-    incidents = _load_incidents(start_time, end_time)
+    incidents = get_incidents(start_time, end_time)
 
     daily = Counter()
     combined_daily = Counter()
@@ -131,8 +351,9 @@ def get_management_data(period):
 
     for incident in incidents:
         timestamp_text = incident["time"]
-        # Athena returns timestamp without offset; it represents Sao Paulo time.
-        local_time = datetime.fromisoformat(timestamp_text)
+        local_time = datetime.fromisoformat(
+            timestamp_text.replace("Z", "+00:00")
+        )
         if local_time.tzinfo is None:
             local_time = local_time.replace(tzinfo=LOCAL_TIMEZONE)
         else:
@@ -183,6 +404,10 @@ def get_management_data(period):
         # hourly averages are not misrepresented as raw sensor peaks.
         "temperature_peak": None,
         "vibration_peak": None,
-        "source": "AWS Glue Gold / Athena",
+        "source": (
+            "AWS Glue Gold / Athena"
+            if get_incident_data_source() == "athena"
+            else "InfluxDB local"
+        ),
         "incident_table": os.getenv("GOLD_INCIDENTS_TABLE", "gold_azure_incidents"),
     }

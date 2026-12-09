@@ -39,6 +39,9 @@ BASE_DIR = Path(__file__).resolve().parent
 BUFFER_DIR = BASE_DIR / "data" / "buffer_azure_s3"
 PENDING_DIR = BUFFER_DIR / "pending"
 ACTIVE_FILE = BUFFER_DIR / "active.jsonl"
+INCIDENT_ACTIVE_FILE = BUFFER_DIR / "incidents-active.jsonl"
+INCIDENT_PENDING_DIR = BUFFER_DIR / "incidents_pending"
+INCIDENT_S3_PREFIX = os.getenv("AZURE_INCIDENTS_S3_PREFIX", "telemetria_azure_incidentes").strip("/")
 
 buffer_lock = threading.Lock()
 buffer_row_count = 0
@@ -52,6 +55,7 @@ def utc_now():
 def ensure_directories():
     BUFFER_DIR.mkdir(parents=True, exist_ok=True)
     PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    INCIDENT_PENDING_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def parse_timestamp(value):
@@ -121,6 +125,81 @@ def event_body_to_records(event):
     if not records:
         raise ValueError("Payload Azure não produziu registros de máquina.")
     return records
+
+
+def event_body_to_incidents(event):
+    payload = json.loads(event.body_as_str(encoding="UTF-8"))
+    items = payload.get("incidents", [])
+    if not isinstance(items, list):
+        raise ValueError("Campo 'incidents' do payload Azure deve ser uma lista.")
+
+    records = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        machine = str(item.get("machine", "")).strip()
+        timestamp = item.get("timestamp")
+        reason = str(item.get("reason", "")).strip()
+        if not machine or not timestamp or reason not in (
+            "temperatura", "vibracao", "temperatura_e_vibracao"
+        ):
+            raise ValueError("Evento de incidente sem máquina, timestamp ou motivo válido.")
+
+        records.append({
+            "machine_id": machine,
+            "event_time": str(timestamp),
+            "reason": reason,
+            "temperature": float(item["temperature"]),
+            "vibration": float(item["vibration"]),
+            "gateway": payload.get("gateway", "gateway-pick-and-place"),
+        })
+    return records
+
+
+def append_incident_records(records):
+    if not records:
+        return
+    INCIDENT_PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    lines = "".join(
+        json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        for record in records
+    )
+    with buffer_lock:
+        with INCIDENT_ACTIVE_FILE.open("a", encoding="utf-8", newline="\n") as file:
+            file.write(lines)
+            file.flush()
+            os.fsync(file.fileno())
+
+
+def rotate_incident_buffer():
+    with buffer_lock:
+        if not INCIDENT_ACTIVE_FILE.exists() or INCIDENT_ACTIVE_FILE.stat().st_size == 0:
+            return
+        stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+        target = INCIDENT_PENDING_DIR / f"incidents-{stamp}-{uuid.uuid4().hex}.jsonl"
+        INCIDENT_ACTIVE_FILE.replace(target)
+
+
+def upload_pending_incidents(s3_client):
+    INCIDENT_PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    for path in sorted(INCIDENT_PENDING_DIR.glob("incidents-*.jsonl")):
+        try:
+            stamp_text = path.name.split("-", 2)[1]
+            batch_time = datetime.strptime(stamp_text, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            key = (
+                f"{INCIDENT_S3_PREFIX}/ano={batch_time:%Y}/mes={batch_time:%m}/"
+                f"dia={batch_time:%d}/{path.name}"
+            )
+            body = path.read_bytes()
+            s3_client.put_object(
+                Bucket=S3_BUCKET, Key=key, Body=body,
+                ContentType="application/x-ndjson",
+                ServerSideEncryption="AES256",
+            )
+            path.unlink()
+            print(f"[AZURE S3] Incidentes enviados: {body.count(bytes([10]))} | s3://{S3_BUCKET}/{key}")
+        except Exception as exc:
+            print(f"[AZURE S3] Falha no envio de incidentes {path.name}; mantido para nova tentativa: {exc}")
 
 
 def append_records(records):
@@ -199,6 +278,8 @@ def flush_worker(s3_client):
     while not stop_event.wait(FLUSH_INTERVAL_SECONDS):
         rotate_active_buffer()
         upload_pending_files(s3_client)
+        rotate_incident_buffer()
+        upload_pending_incidents(s3_client)
 
 
 def on_event(partition_context, event):
@@ -207,10 +288,14 @@ def on_event(partition_context, event):
 
     try:
         records = event_body_to_records(event)
-        append_records(records)
+        incidents = event_body_to_incidents(event)
+        if records:
+            append_records(records)
+        if incidents:
+            append_incident_records(incidents)
         print(
             f"[AZURE EVENT HUB] Evento recebido | partição={partition_context.partition_id} "
-            f"| máquinas={len(records)}"
+            f"| máquinas={len(records)} | incidentes={len(incidents)}"
         )
     except Exception as exc:
         print(f"[AZURE EVENT HUB] Evento ignorado por formato inválido: {exc}")
@@ -224,12 +309,14 @@ def main():
 
     ensure_directories()
 
-    session = boto3.Session(profile_name="default", region_name=AWS_REGION)
+    session = boto3.Session(region_name=AWS_REGION)
     s3_client = session.client("s3")
 
     # Recupera lotes pendentes e o buffer ativo de uma execução anterior.
     rotate_active_buffer()
     upload_pending_files(s3_client)
+    rotate_incident_buffer()
+    upload_pending_incidents(s3_client)
 
     flusher = threading.Thread(
         target=flush_worker,
@@ -264,6 +351,8 @@ def main():
         stop_event.set()
         rotate_active_buffer()
         upload_pending_files(s3_client)
+        rotate_incident_buffer()
+        upload_pending_incidents(s3_client)
         print("[AZURE EVENT HUB] Consumidor encerrado.")
 
 

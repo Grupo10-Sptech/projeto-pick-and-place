@@ -1,8 +1,10 @@
 import json
 import os
+from pathlib import Path
 import time
 import threading
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import paho.mqtt.client as mqtt
 from azure.iot.device import IoTHubDeviceClient, Message
@@ -43,6 +45,27 @@ aggregate_lock = threading.Lock()
 # Sequência dos resumos agregados, controlada por máquina.
 # Reinicia em 1 quando o gateway é reiniciado.
 machine_sequences = {}
+consecutive_anomalies = {}
+incident_condition_active = {}
+incident_events = []
+incident_state_path = Path(__file__).resolve().parent / "data" / "azure_gateway_incident_state.json"
+incident_state_path.parent.mkdir(parents=True, exist_ok=True)
+local_day = datetime.now(ZoneInfo("America/Sao_Paulo")).date().isoformat()
+daily_incident_count = 0
+
+try:
+    saved_state = json.loads(incident_state_path.read_text(encoding="utf-8"))
+    if saved_state.get("date") == local_day:
+        daily_incident_count = int(saved_state.get("count", 0))
+except (OSError, ValueError, TypeError):
+    pass
+
+
+def save_incident_state():
+    incident_state_path.write_text(
+        json.dumps({"date": local_day, "count": daily_incident_count}),
+        encoding="utf-8",
+    )
 
 
 def utc_now():
@@ -98,7 +121,15 @@ def add_reading(data):
         )
         is_critical = False
 
+    global local_day, daily_incident_count
+
+    current_day = datetime.now(ZoneInfo("America/Sao_Paulo")).date().isoformat()
     with aggregate_lock:
+        if current_day != local_day:
+            local_day = current_day
+            daily_incident_count = 0
+            save_incident_state()
+
         agg = aggregates.setdefault(
             machine,
             create_aggregate(
@@ -140,13 +171,55 @@ def add_reading(data):
         if is_critical:
             agg["criticals"] += 1
 
+        # Reproduz a regra operacional de incidente: cinco leituras
+        # consecutivas acima de pelo menos um limite.
+        incident_active = (
+            temperature > temperature_threshold
+            or vibration > vibration_threshold
+        )
+        if incident_active:
+            consecutive_anomalies[machine] = consecutive_anomalies.get(machine, 0) + 1
+        else:
+            consecutive_anomalies[machine] = 0
+            incident_condition_active[machine] = False
+
+        if (
+            incident_active
+            and consecutive_anomalies[machine] >= 5
+            and not incident_condition_active.get(machine, False)
+        ):
+            if temperature > temperature_threshold and vibration > vibration_threshold:
+                reason = "temperatura_e_vibracao"
+            elif temperature > temperature_threshold:
+                reason = "temperatura"
+            else:
+                reason = "vibracao"
+
+            if daily_incident_count < 5:
+                incident_events.append({
+                    "machine": str(machine),
+                    "timestamp": str(timestamp),
+                    "reason": reason,
+                    "temperature": temperature,
+                    "vibration": vibration,
+                })
+                daily_incident_count += 1
+                save_incident_state()
+            else:
+                print("Limite diário total de 5 incidentes atingido no gateway.")
+
+            incident_condition_active[machine] = True
+
         agg["window_end"] = timestamp
 
 
 def take_snapshot():
+    global incident_events
     with aggregate_lock:
         current = aggregates.copy()
         aggregates.clear()
+        current_incidents = incident_events
+        incident_events = []
 
     result = []
 
@@ -178,7 +251,7 @@ def take_snapshot():
             "end": agg["window_end"],
         })
 
-    return result
+    return result, current_incidents
 
 
 # =========================================================
@@ -205,12 +278,13 @@ def on_message(client, userdata, message):
 # AZURE IOT HUB
 # =========================================================
 
-def send_aggregate(azure_client, machines):
+def send_aggregate(azure_client, machines, incidents=None):
     payload = {
         "gateway": GATEWAY_ID,
         "period_seconds": FLUSH_INTERVAL_SECONDS,
         "generated_at": utc_now(),
         "machines": machines,
+        "incidents": incidents or [],
     }
 
     body = json.dumps(
@@ -275,16 +349,20 @@ def main():
         while True:
             time.sleep(FLUSH_INTERVAL_SECONDS)
 
-            machines = take_snapshot()
+            machines, incidents = take_snapshot()
 
-            if not machines:
-                print("Nenhuma leitura recebida nesta janela.")
+            if not machines and not incidents:
+                print("Nenhuma leitura ou incidente recebido nesta janela.")
                 continue
 
             try:
-                send_aggregate(azure_client, machines)
+                send_aggregate(azure_client, machines, incidents)
             except Exception as exc:
-                print(f"Falha ao enviar ao Azure: {exc}")
+                # Não descarta eventos reais se o envio ao IoT Hub falhar.
+                if incidents:
+                    with aggregate_lock:
+                        incident_events[:0] = incidents
+                print(f"Falha ao enviar ao Azure; incidentes preservados para nova tentativa: {exc}")
 
     except KeyboardInterrupt:
         print("Encerrando gateway...")

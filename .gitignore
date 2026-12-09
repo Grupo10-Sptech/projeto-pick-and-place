@@ -10,7 +10,7 @@ data/buffer/
 # Credenciais e chaves privadas
 *.pem
 
-# Dados temporários de validação Azure
+# Dados temporï¿½rios de validaï¿½ï¿½o Azure
 data/azure_bronze_validation/
 
 # Argumentos utilizados nos testes do Glue
@@ -26,3 +26,5 @@ credenciais.txt
 data/buffer_azure_s3/
 /air
 /pick-and-place-backend.tar.gz
+
+data/azure_gateway_incident_state.json

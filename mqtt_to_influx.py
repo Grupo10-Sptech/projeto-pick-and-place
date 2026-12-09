@@ -1,4 +1,4 @@
-﻿
+
 import json
 import os
 import time as system_time
@@ -65,10 +65,7 @@ START_AWS_MQTT_TO_INFLUX = (
 )
 
 aws_session = (
-    boto3.Session(
-        profile_name="default",
-        region_name=S3_REGION,
-    )
+    boto3.Session(region_name=S3_REGION)
     if START_AWS_MQTT_TO_INFLUX
     else None
 )

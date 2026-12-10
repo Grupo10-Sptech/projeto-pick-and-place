@@ -12,6 +12,7 @@ const message = document.getElementById("managementMessage");
 const maintenanceHoursPerIncident = 0.5;
 const maxMaintenanceHoursPerDay = 24;
 const downtimeCostPerIncident = 150;
+const refreshInterval = 10000;
 
 function formatDate(value) {
     if (!value) return "--";
@@ -276,6 +277,9 @@ function renderManagementChart(containerId, buckets, chartType) {
 }
 
 let currentChartBuckets = [];
+let managementRefreshTimeout;
+let managementRequestInProgress = false;
+let refreshAfterCurrentRequest = false;
 
 function updateIndicators(data) {
     const incidents = data.incidents || {};
@@ -308,6 +312,12 @@ function updateIndicators(data) {
 }
 
 async function loadManagementData() {
+    if (managementRequestInProgress) {
+        refreshAfterCurrentRequest = true;
+        return;
+    }
+
+    managementRequestInProgress = true;
     const period = periodFilter.value;
 
     try {
@@ -352,6 +362,19 @@ async function loadManagementData() {
         message.textContent = error instanceof Error
             ? error.message
             : "Não foi possível carregar os indicadores.";
+    } finally {
+        managementRequestInProgress = false;
+        window.clearTimeout(managementRefreshTimeout);
+
+        if (refreshAfterCurrentRequest) {
+            refreshAfterCurrentRequest = false;
+            void loadManagementData();
+        } else {
+            managementRefreshTimeout = window.setTimeout(
+                loadManagementData,
+                refreshInterval
+            );
+        }
     }
 }
 
@@ -386,7 +409,10 @@ setupManagementTheme();
 startAlertCountPolling();
 startSystemStatusPolling();
 
-periodFilter.addEventListener("change", loadManagementData);
+periodFilter.addEventListener("change", () => {
+    window.clearTimeout(managementRefreshTimeout);
+    void loadManagementData();
+});
 
 let chartResizeTimeout;
 window.addEventListener("resize", () => {

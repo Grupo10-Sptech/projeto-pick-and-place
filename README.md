@@ -44,6 +44,8 @@ Abra o endereço mostrado pelo Vite (por padrão, `http://localhost:5173/`). Ap�
 - Histórico de incidentes: `http://localhost:5173/historico.html`
 - Painel gerencial: `http://localhost:5173/gerencial.html`
 
+O Painel Gerencial atualiza automaticamente os indicadores e gráficos a cada 10 segundos; trocar o período selecionado consulta os dados imediatamente.
+
 No Histórico de Incidentes, o botão **Baixar relatório** baixa `incidentes.xlsx` com os incidentes do mês vigente, incluindo data, máquina, temperatura, vibração e indicação de incidente combinado.
 
 O Vite atualiza a página automaticamente quando os arquivos da interface são alterados. Para encerrar todos os processos, pressione `Ctrl+C` no terminal.
